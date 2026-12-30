@@ -18,6 +18,7 @@ import {
 import { deliveryEmailService } from './email/deliveryEmails';
 import { recordParcelAlertRemoved, recordParcelsForgotten, recordPublicLookupUsage } from './metrics';
 import { pushServices } from './push';
+import { UpsBellService, UpsBellWorker } from './upsBell';
 import { FriendshipPushService, FriendshipPushWorker } from './friendshipPush';
 import { ReviewQueueReplay } from './reviewQueues';
 import { serviceClient } from './runtime';
@@ -62,7 +63,8 @@ function initialState(): BackgroundState {
 
 /** Minutes between scheduled runs: every 2 by day, every 20 overnight. */
 function runMinutes(local: DateTime): number {
-  return local.hour >= 8 && local.hour < 22 ? 2 : 20;
+  // fkeil: Läufe alle 2 Minuten schon ab 7 Uhr, für die UPS-Pakete (trackingSync.ts).
+  return local.hour >= 7 && local.hour < 22 ? 2 : 20;
 }
 
 /** When the schedule's current window opened: the last even minute by day, the last :00, :20 or :40 overnight. */
@@ -609,6 +611,7 @@ interface BackgroundRuntime {
   worker: SyncJobWorker;
   scheduler: ScheduledSync;
   friendshipWorker: FriendshipPushWorker;
+  upsBell: UpsBellWorker;
   reviews: ReviewQueueReplay;
 }
 
@@ -625,12 +628,14 @@ export function startBackgroundServices(): BackgroundRuntime | null {
     current.worker.start();
     current.scheduler.start();
     current.friendshipWorker.start();
+    current.upsBell.start();
     current.reviews.start();
     return current;
   }
   current?.worker.stop();
   current?.scheduler.stop();
   current?.friendshipWorker?.stop();
+  current?.upsBell?.stop();
   current?.reviews?.stop();
   const state = initialState();
   const notifier = pushServices(client);
@@ -648,11 +653,13 @@ export function startBackgroundServices(): BackgroundRuntime | null {
   const friendshipWorker = new FriendshipPushWorker(new FriendshipPushService(client, notifier.web, notifier.native));
   // Once per deployed version, the support backlog is replayed against it.
   const reviews = new ReviewQueueReplay(client);
-  const runtime = { client, state, worker, scheduler, friendshipWorker, reviews };
+  const upsBell = new UpsBellWorker(notifier.native ? new UpsBellService(client, notifier.native) : null);
+  const runtime = { client, state, worker, scheduler, friendshipWorker, upsBell, reviews };
   globalBackground.__deliveryBackgroundRuntime = runtime;
   worker.start();
   scheduler.start();
   friendshipWorker.start();
+  upsBell.start();
   reviews.start();
   logOperationalEvent('background_services_started', {
     sync_enabled: true,
@@ -680,6 +687,7 @@ export async function drainBackgroundServices(): Promise<void> {
   runtime.state.draining = true;
   runtime.scheduler.stop();
   runtime.friendshipWorker.stop();
+  runtime.upsBell.stop();
   runtime.reviews.stop();
   await runtime.worker.drain();
 }
